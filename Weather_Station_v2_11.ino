@@ -176,7 +176,8 @@ struct PrecipitationOutlook
   long changeUtc = 0;    // start or end; 0 = no change within 24 hours
 };
 
-uint16_t supplyMv = 0; // 3V3 rail, measured before every drawing
+uint16_t batteryMv = 0; // cell voltage before every update; 0 = no reading
+bool batteryEmpty = false; // updates are paused until the cell is charged
 NextDaySummary nextDay;
 PrecipitationOutlook outlook;
 // Pressure history in RAM; it survives light sleep but not a power loss.
@@ -191,6 +192,7 @@ int32_t portalApChannel = 1;
 bool alertsUnavailable = false;
 uint8_t failedUpdates = 0;
 bool noDataShown = false;
+bool screenCleared = false; // redraw even if the next update fails
 bool setupScreenShown = false;
 String setupScreenReason;
 bool setupNeeded = false; // last failure can be fixed on the setup page
@@ -2127,6 +2129,9 @@ void drawStartupScreen(uint8_t state)
   {
     setFontAndColor(&FreeSansBold12pt7b);
     printCentered("Connecting to Wi-Fi...", 200, 174);
+    setFontAndColor(&FreeSans9pt7b);
+    printCentered(batteryMv > 0 ? "Battery " + String(batteryMv / 1000.0f, 2) + " V"
+                                : String("Battery: no reading on A0"), 200, 220);
   }
   else
   {
@@ -2242,6 +2247,41 @@ bool validCountryCode(const String &country)
          country[1] >= 'A' && country[1] <= 'Z';
 }
 
+// White screen, so that no old picture stays in the panel. With lowBattery it
+// carries a short note.
+void refreshBlankScreen(bool lowBattery)
+{
+  initializeDisplayController(F("before blank screen"), true);
+  display.setFullWindow();
+  display.firstPage();
+  do
+  {
+    display.fillScreen(GxEPD_WHITE);
+    if (lowBattery)
+    {
+      setFontAndColor(&FreeSansBold12pt7b, GxEPD_BLACK);
+      printCentered("Battery empty", 200, 140);
+      setFontAndColor(&FreeSans9pt7b, GxEPD_BLACK);
+      printCentered("Please charge (" + String(batteryMv / 1000.0f, 2) + " V)", 200, 168);
+    }
+    yield();
+  }
+  while (display.nextPage());
+  delay(150);
+  display.hibernate();
+}
+
+// Clears the screen and sleeps until RST is pressed or the power is reconnected.
+void turnOffStation()
+{
+  Serial.println(F("Turning off: clearing the screen, then deep sleep"));
+  WiFi.mode(WIFI_OFF);
+  refreshBlankScreen(false);
+  Serial.flush();
+  ESP.deepSleep(0);
+  while (true) delay(100); // deep sleep starts within a moment
+}
+
 String buildPortalPage()
 {
   printMemoryDiagnostics(F("before Wi-Fi scan"));
@@ -2249,7 +2289,7 @@ String buildPortalPage()
   printMemoryDiagnostics(F("after Wi-Fi scan"));
 
   String page;
-  page.reserve(11000);
+  page.reserve(11600);
   page += F("<!doctype html><html><head><meta charset='utf-8'>");
   page += F("<meta name='viewport' content='width=device-width,initial-scale=1'>");
   page += F("<title>Weather Station Setup</title><style>");
@@ -2337,6 +2377,9 @@ String buildPortalPage()
   page += F("<button type='button' id='testButton' style='background:#24527a'>Test connection</button>");
   page += F("<small id='testStatus' style='font-size:15px' aria-live='polite'>Checks Wi-Fi, city and API key without saving. Your phone may drop off WeatherStation-Setup for a moment; reconnect and the result will still be here.</small>");
   page += F("<button type='submit'>Save and start</button></form>");
+  page += F("<div class='danger-zone'><form method='post' action='/turn-off' onsubmit=\"return confirm('Clear the screen and turn off? To start again, press RST or disconnect and reconnect the power.');\">");
+  page += F("<button class='danger' type='submit'>Clear screen and turn off</button></form>");
+  page += F("<small>For storage. Saved settings are kept. Starts again with RST or by reconnecting the power.</small></div>");
   page += F("<div class='danger-zone'><form method='post' action='/reset-config' onsubmit=\"return confirm('Delete Wi-Fi, city, country and OpenWeather API key?');\">");
   page += F("<button class='danger' type='submit'>Clear all</button></form>");
   page += F("<small>Deletes only the saved station configuration, then restarts into setup.</small></div>");
@@ -2527,6 +2570,7 @@ bool runConfigurationPortal(const __FlashStringHelper *reason,
   ESP8266WebServer webServer(WEB_PORT);
   bool restartRequested = false;
   bool settingsSaved = false;
+  bool turnOffRequested = false;
   PortalTest test;
   const uint32_t openedMs = millis();
   uint32_t lastRequestMs = openedMs;
@@ -2662,6 +2706,15 @@ bool runConfigurationPortal(const __FlashStringHelper *reason,
     restartAt = millis() + 1800UL;
   });
 
+  webServer.on("/turn-off", HTTP_POST, [&webServer, &turnOffRequested, &restartAt]()
+  {
+    webServer.sendHeader("Cache-Control", "no-store");
+    webServer.send(200, "text/html; charset=utf-8",
+                   F("<!doctype html><meta name='viewport' content='width=device-width'><h2>Turning off</h2><p>The screen turns white in about half a minute. To start again, press RST or disconnect and reconnect the power.</p>"));
+    turnOffRequested = true;
+    restartAt = millis() + 1200UL;
+  });
+
   webServer.on("/reset-config", HTTP_POST,
     [&webServer, &restartRequested, &restartAt]()
   {
@@ -2707,6 +2760,20 @@ bool runConfigurationPortal(const __FlashStringHelper *reason,
     {
       lastStationCount = stationCount;
       Serial.printf("SoftAP connected clients: %u\n", stationCount);
+    }
+
+    if (turnOffRequested)
+    {
+      if (static_cast<int32_t>(millis() - restartAt) >= 0)
+      {
+        webServer.stop();
+        dnsServer.stop();
+        WiFi.softAPdisconnect(true);
+        delay(150);
+        turnOffStation(); // does not return
+      }
+      delay(2);
+      continue;
     }
 
     stepPortalTest(test);
@@ -2817,26 +2884,68 @@ String displayName(const String &utf8)
   return out;
 }
 
-// Battery symbol with the measured 3V3 supply voltage. The rail stays near 3.3 V
-// until the battery is low, so this is a warning and not a charge gauge.
-constexpr uint16_t LOW_SUPPLY_MV = 3000;
+// Battery measurement: battery plus (B+) -> BATTERY_RESISTOR_KOHM -> A0.
+// NodeMCU boards already have 220k + 100k behind A0; the chip itself takes 0-1 V.
+constexpr uint32_t BATTERY_RESISTOR_KOHM = 180;
+constexpr uint32_t A0_DIVIDER_TOP_KOHM = 220;
+constexpr uint32_t A0_DIVIDER_BOTTOM_KOHM = 100;
+// Multimeter value / displayed value * 1000 (both in volts).
+constexpr uint32_t BATTERY_CALIBRATION_PERMILLE = 1000;
+constexpr uint8_t LOW_BATTERY_PERCENT = 15;
+constexpr uint16_t BATTERY_EMPTY_MV = 3400;  // clear the screen and pause
+constexpr uint16_t BATTERY_RESUME_MV = 3600; // charged again: carry on
+
+// Converts the sum of `samples` ADC readings (0-1023 each) to the cell voltage.
+// Returns 0 if no battery is connected to A0.
+uint16_t batteryMvFromAdc(uint32_t sum, uint32_t samples)
+{
+  constexpr uint32_t TOTAL_KOHM = BATTERY_RESISTOR_KOHM + A0_DIVIDER_TOP_KOHM + A0_DIVIDER_BOTTOM_KOHM;
+  const uint32_t pinMv = sum * 1000UL / (samples * 1023UL);
+  const uint32_t mv = pinMv * TOTAL_KOHM / A0_DIVIDER_BOTTOM_KOHM * BATTERY_CALIBRATION_PERMILLE / 1000UL;
+  return mv < 2500 || mv > 4600 ? 0 : static_cast<uint16_t>(mv);
+}
+
+// Typical resting curve of a Li-ion cell; an estimate, not a fuel gauge.
+uint8_t batteryPercent(uint16_t mv)
+{
+  static const uint16_t curve[][2] = {
+    {3300, 0}, {3500, 8}, {3600, 17}, {3680, 30}, {3740, 40}, {3800, 50},
+    {3870, 60}, {3940, 70}, {4010, 80}, {4080, 90}, {4160, 100}};
+  constexpr uint8_t POINTS = sizeof(curve) / sizeof(curve[0]);
+  if (mv <= curve[0][0]) return 0;
+  for (uint8_t i = 1; i < POINTS; ++i)
+  {
+    if (mv >= curve[i][0]) continue;
+    const uint32_t span = curve[i][0] - curve[i - 1][0];
+    return curve[i - 1][1] + (mv - curve[i - 1][0]) * (curve[i][1] - curve[i - 1][1]) / span;
+  }
+  return 100;
+}
+
+// No reading (no resistor, or powered over USB) never counts as empty.
+bool batteryIsEmpty(uint16_t mv, bool wasEmpty)
+{
+  return mv > 0 && (wasEmpty ? mv < BATTERY_RESUME_MV : mv <= BATTERY_EMPTY_MV);
+}
 
 // Returns the x position right of the symbol.
 int16_t drawBatterySymbol(int16_t x, int16_t y)
 {
   constexpr int16_t WIDTH = 56;
   constexpr int16_t HEIGHT = 20;
-  const uint16_t color = supplyMv < LOW_SUPPLY_MV ? GxEPD_RED : GxEPD_BLACK;
+  const bool known = batteryMv > 0;
+  const uint8_t percent = batteryPercent(batteryMv);
+  const uint16_t color = known && percent <= LOW_BATTERY_PERCENT ? GxEPD_RED : GxEPD_BLACK;
   display.drawRoundRect(x, y, WIDTH, HEIGHT, 3, color);
   display.fillRect(x + WIDTH, y + 6, 3, HEIGHT - 12, color);
   setFontAndColor(&FreeSans9pt7b, color);
-  printCentered(String(supplyMv / 1000.0f, 2) + "V", x + WIDTH / 2, y + 16);
+  printCentered(known ? String(percent) + "%" : String("--"), x + WIDTH / 2, y + 16);
   return x + WIDTH + 3;
 }
 
 void drawHeader()
 {
-  const int16_t batteryRight = supplyMv > 0 ? drawBatterySymbol(5, 5) : 0;
+  const int16_t batteryRight = drawBatterySymbol(5, 5);
   setFontAndColor(&FreeSansBold9pt7b);
 
   const int16_t HEADER_LEFT = batteryRight + 7;
@@ -3446,6 +3555,7 @@ long estimatedUtc()
 
 uint32_t minutesUntilNextUpdate()
 {
+  if (batteryEmpty) return 60; // only a quick look at the voltage, also at night
   uint32_t minutes = UPDATE_INTERVAL_MINUTES;
   if (failedUpdates > 0) // 10, 20, 40, then 60 minutes
   {
@@ -3465,24 +3575,52 @@ uint32_t minutesUntilNextUpdate()
   return minutes;
 }
 
-// The ADC measures the chip's own supply (3V3 rail). A0 must stay unconnected.
-ADC_MODE(ADC_VCC);
-
-uint16_t readSupplyMv()
+// Call with Wi-Fi off: the reading is steadier and the cell is not loaded.
+void measureBattery()
 {
+  constexpr uint32_t SAMPLES = 32;
   uint32_t sum = 0;
-  for (uint8_t i = 0; i < 16; ++i)
+  for (uint32_t i = 0; i < SAMPLES; ++i)
   {
-    sum += ESP.getVcc();
+    sum += analogRead(A0);
     delay(2);
   }
-  // This board reads 3023 mV on USB, where the regulator should deliver 3300 mV.
-  return static_cast<uint16_t>(sum / 16UL * 3300UL / 3023UL);
+  batteryMv = batteryMvFromAdc(sum, SAMPLES);
+  Serial.printf("Battery: %u mV, %u%% (A0 average %lu)\n", batteryMv,
+                batteryPercent(batteryMv), static_cast<unsigned long>(sum / SAMPLES));
+}
+
+// Returns true while the battery is empty. Clears the screen once.
+bool pauseForEmptyBattery()
+{
+  measureBattery();
+  bool empty = batteryIsEmpty(batteryMv, batteryEmpty);
+  if (empty && !batteryEmpty)
+  {
+    delay(2000); // one short dip is not an empty battery
+    measureBattery();
+    empty = batteryIsEmpty(batteryMv, false);
+    if (empty)
+    {
+      refreshBlankScreen(true);
+      setupScreenShown = false;
+      noDataShown = false;
+    }
+  }
+  else if (!empty && batteryEmpty) screenCleared = true;
+  batteryEmpty = empty;
+  return empty;
 }
 
 void updateAndDraw()
 {
   const uint32_t started = millis();
+  WiFi.mode(WIFI_OFF);
+  if (pauseForEmptyBattery())
+  {
+    Serial.println(F("Battery empty: no update"));
+    return;
+  }
   if (!littleFsReady && initializeFileSystem()) loadConfiguration(); // failed at boot: try again
   bool ok;
   while (!(ok = updateWeather()) && setupNeeded)
@@ -3499,21 +3637,18 @@ void updateAndDraw()
     }
     failedUpdates = 0; // new settings: use them now
   }
-  const uint16_t loadedMv = readSupplyMv();
   WiFi.mode(WIFI_OFF); // the slow E-Ink refresh does not need the radio
-  delay(20);
-  supplyMv = readSupplyMv();
-  Serial.printf("Supply: %u mV with Wi-Fi on, %u mV with Wi-Fi off\n", loadedMv, supplyMv);
   if (ok) setClock(currentWeather.timestampUtc);
   failedUpdates = ok ? 0 : (failedUpdates < 200 ? failedUpdates + 1 : failedUpdates);
 
   // Weather server trouble only: keep the last weather (it shows its own time).
-  if (ok || setupScreenShown || (!currentWeather.valid && !noDataShown))
+  if (ok || setupScreenShown || screenCleared || (!currentWeather.valid && !noDataShown))
   {
     initializeDisplayController(F("before weather screen"), true);
     refreshDisplay(ok ? F("weather") : F("no data"));
     noDataShown = !ok;
     setupScreenShown = false;
+    screenCleared = false;
   }
   Serial.printf("Update %s, took %lu ms\n", ok ? "OK" : "FAILED",
                 static_cast<unsigned long>(millis() - started));
@@ -3525,7 +3660,7 @@ void setup()
   Serial.begin(115200);
   delay(100);
   Serial.println();
-  Serial.println(F("Weather Station v2.41 starting"));
+  Serial.println(F("Weather Station v2.42 starting"));
   Serial.print(F("RESET reason: "));
   Serial.println(ESP.getResetReason());
   Serial.print(F("RESET info: "));
@@ -3559,7 +3694,11 @@ void setup()
     clearResetMark();
     runConfigurationPortal(F("RST pressed twice"));
   }
-  else if (hasSavedConfiguration) refreshStartupScreen(STARTUP_STATE_CONNECTING);
+  else if (hasSavedConfiguration)
+  {
+    measureBattery(); // the start screen shows the voltage for calibration
+    if (!batteryIsEmpty(batteryMv, false)) refreshStartupScreen(STARTUP_STATE_CONNECTING);
+  }
   clearResetMark();
 
   // Opens setup by itself if settings are missing or the connection fails.
